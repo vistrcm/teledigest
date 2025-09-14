@@ -154,7 +154,7 @@ async def summary(oai, content, images=None):
         messages.append({"role": "user", "content": content})
 
     completion = await oai.chat.completions.create(
-        model="gpt-4.1",
+        model="gpt-5",
         n=1,  # only one completion
         messages=messages,
     )
