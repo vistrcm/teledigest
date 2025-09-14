@@ -70,7 +70,7 @@ class Storage:
         # Download media to memory buffer
         buffer = BytesIO()
         await message.download_media(file=buffer)
-        
+
         # Reset buffer pointer to start
         buffer.seek(0)
         

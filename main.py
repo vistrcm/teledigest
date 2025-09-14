@@ -13,6 +13,24 @@ logger = logging.getLogger(__name__)
 
 RETRIEVE_LIMIT = 2  # number of messages to tetrieve if no data
 
+def retry(retries=3, sleep_time=2):
+    """Retry decorator for Telegram operations."""
+    def decorator(func):
+        async def wrapper(*args, **kwargs):
+            for attempt in range(retries):
+                try:
+                    return await func(*args, **kwargs)
+                except FloodWaitError as e:
+                    if attempt == retries - 1:
+                        raise
+                    await asyncio.sleep(e.seconds + 1)
+                except Exception as e:
+                    if attempt == retries - 1:
+                        raise
+                    await asyncio.sleep(sleep_time)
+        return wrapper
+    return decorator
+
 try:
     API_ID = int(os.environ["API_ID"])
     API_HASH = os.environ["API_HASH"]
@@ -200,6 +218,7 @@ def messages2text(messages):
     return "\n=-=-=-=-=\n".join(formatted_parts)
 
 
+@retry()
 async def get_dialogs(client):
     dialogs = []
     async for dialog in client.iter_dialogs():
@@ -207,6 +226,7 @@ async def get_dialogs(client):
     return dialogs
 
 
+@retry()
 async def get_username(message):
     chat = await message.get_chat()
     return chat.username
