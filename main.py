@@ -1,183 +1,40 @@
-from telethon import TelegramClient
-from telethon.tl import types
-import os
+"""Fetch new messages of the channels in `channels.txt` once, as one age-encrypted JSON Lines batch.
+
+Run: `pipenv run python main.py`. Prints the path of the new batch file on stdout; logs go to
+stderr. Exit codes: 0 all channels fetched, 1 at least one channel failed, 2 config or login error.
+"""
+
 import asyncio
+import getpass
+import json
 import logging
-from data import Storage
-from telethon.sessions import StringSession
+import os
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import timezone
+from functools import partial
+from pathlib import Path
+
 import pyrage
-from openai import AsyncOpenAI
-import textwrap
+from telethon import TelegramClient, utils
+from telethon.errors import FloodWaitError, RPCError, SessionPasswordNeededError
+from telethon.sessions import StringSession
+from telethon.tl import types
+
+from data import Storage
 
 logger = logging.getLogger(__name__)
 
-RETRIEVE_LIMIT = 2  # number of messages to tetrieve if no data
+FIRST_RUN_LIMIT = 50  # messages returned the first time a channel is fetched
+FLOOD_SLEEP_THRESHOLD = 600  # seconds Telethon sleeps by itself on a FloodWait before failing
 
-try:
-    API_ID = int(os.environ["API_ID"])
-    API_HASH = os.environ["API_HASH"]
-    AGE_KEY = os.environ["AGE_KEY"]
-    IDENTITY = pyrage.x25519.Identity.from_str(AGE_KEY)
-    OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-except KeyError:
-    print("Please set required environment variables")
-    exit(1)
-except ValueError:
-    print("API_ID must be an integer")
-    exit(2)
-
-storage = Storage("data", IDENTITY)
-session = storage.get_session()
-client = TelegramClient(session, API_ID, API_HASH)
-oai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
-
-system_prompt = """
-You are a specialized Telegram message summarizer for digesting channel and chat content.
-You will receive raw messages delimited by '=-=-=-=-=' from a single Telegram source.
-
-## Language Detection & Response
-CRITICAL: Analyze the language distribution of the messages and respond in the SAME language:
-- Russian messages → Russian summary
-- Ukrainian messages → Ukrainian summary  
-- English messages → English summary
-- Mixed languages → Use the most frequent language (>50% of content)
-- Equal distribution → Use the language of the most recent/important messages
-
-## Content Analysis Process
-1. **Identify Content Types**: Distinguish between news, discussions, technical content, announcements, and casual conversation
-2. **Extract Key Information**: Focus on actionable items, important updates, decisions, and significant developments
-3. **Handle Duplicates**: Merge repeated information, prioritize corrections over original statements
-4. **Preserve Context**: Maintain meaningful tone, urgency, and emotional context when relevant
-
-## Media Content Handling
-Process these media markers and include them strategically:
-- `[PHOTO]` - Visual content, include if it adds context to the discussion
-- `[VIDEO: filename]` - Video content, mention if it's instructional or newsworthy
-- `[AUDIO: filename]` - Audio messages, include if they contain important information
-- `[FILE: filename]` - Documents/files, always mention as they're usually important
-- `[LOCATION]` - Location sharing, include if relevant to the topic
-- `[CONTACT]` - Contact information, include if it's being shared for a purpose
-- `[POLL: question]` - Polls, summarize the question and context
-- `[WEBPAGE: title]` - Web links, include if they're reference material or news sources
-
-## Technical Content
-- Preserve code snippets with proper formatting
-- Include technical URLs and documentation links
-- Maintain technical terminology and version numbers
-- Summarize technical discussions while preserving key details
-
-## Output Structure
-Organize your summary with:
-- **Main developments/news** (most important content first)
-- **Key decisions or outcomes**
-- **Important links, resources, or media** (with message URLs for reference)
-- **Notable discussions or debates** (if significant)
-- **Action items or next steps** (if any)
-
-## Reference Requirements
-- Include message URLs (https://t.me/username/message_id) for the most important points
-- Reference specific media attachments when they're central to the discussion
-- Link to external resources mentioned in messages
-
-## Quality Standards
-- Ignore trivial messages (greetings, emoji-only, off-topic chatter)
-- Combine related messages into coherent points
-- Prioritize recent information over older contradicted information
-- Maintain chronological flow when it matters for understanding
-- Keep technical accuracy for code, links, and specific details
-
-Present only the final summary without revealing your analysis process.
-"""
+LINK_RE = re.compile(r"(?:https?://)?t\.me/(?:c/(?P<id>\d+)|(?P<name>\w+))(?:/\d+)?/?")
 
 
-async def summary(oai, content, images=None):
-    if not content:
-        return None
-
-    messages = [
-        {
-            "role": "system",
-            "content": system_prompt,
-        }
-    ]
-
-    # If we have images, add them to the message
-    if images and len(images) > 0:
-        # Create a message with text and image content
-        content_parts = [{"type": "text", "text": content}]
-
-        # Add each image as content
-        for img_data in images:
-            content_parts.append({
-                "type": "image_url",
-                "image_url": {
-                    "url": f"data:image/jpeg;base64,{img_data}",
-                    "detail": "low"  # Use low detail to save tokens
-                }
-            })
-
-        messages.append({"role": "user", "content": content_parts})
-    else:
-        # Just text, no images
-        messages.append({"role": "user", "content": content})
-
-    completion = await oai.chat.completions.create(
-        model="gpt-4.1",
-        n=1,  # only one completion
-        messages=messages,
-    )
-
-    return completion.choices[0].message.content
-
-
-def new_history(last_known_msg):
-    return last_known_msg is None
-
-
-def iter_recent(client, entity):
-    return client.iter_messages(entity, limit=RETRIEVE_LIMIT)
-
-
-def iter_since(client, entity, last_known_msg):
-    return client.iter_messages(entity, min_id=last_known_msg)
-
-
-def get_messages_fn(client, entity, last_known_msg):
-    logger.debug("last known message for %s: %s", entity, last_known_msg)
-    if new_history(last_known_msg):
-        logger.info("new history for %s", entity)
-        return iter_recent(client, entity)
-    return iter_since(client, entity, last_known_msg)
-
-
-def newest_message(latest_msg_id, new_msg_id):
-    if latest_msg_id is None:
-        return new_msg_id
-    return max(latest_msg_id, new_msg_id)
-
-
-def messages2text(messages):
-    formatted_parts = []
-    for msg in messages:
-        id = msg["id"]
-        username = msg["username"]
-        text = msg["text"]
-        url = f"https://t.me/{username}/{id}"
-        formatted_parts.append(f"url: {url}\nusername: {username}\n text:{text}")
-
-    return "\n=-=-=-=-=\n".join(formatted_parts)
-
-
-async def get_dialogs(client):
-    dialogs = []
-    async for dialog in client.iter_dialogs():
-        dialogs.append({"id": dialog.id, "name": dialog.name})
-    return dialogs
-
-
-async def get_username(message):
-    chat = await message.get_chat()
-    return chat.username
+class ConfigError(Exception):
+    """Bad env, channel list or login: the run ends with exit code 2."""
 
 
 def get_media_description(message):
@@ -221,108 +78,247 @@ def get_media_description(message):
         return f"[POLL: {message.media.poll.question}]"
 
     elif isinstance(message.media, types.MessageMediaWebPage):
-        return f"[WEBPAGE: {message.media.webpage.title if hasattr(message.media.webpage, 'title') else ''}]"
+        title = getattr(message.media.webpage, "title", "")
+        return f"[WEBPAGE: {title}]"
 
     return "[MEDIA]"
 
-async def process_entity(entity):
-    logger.info("processing: '%s'", entity)
-    entity_path = storage.messages / str(entity)
-    entity_path.mkdir(parents=True, exist_ok=True)
-    photos_dir = entity_path / "photos"
-    photos_dir.mkdir(parents=True, exist_ok=True)
 
-    latest_msg_id = await storage.get_last_known_msg(entity)
-    tasks = []
-    messages = []
-    photo_tasks = []
+def ask(prompt: str) -> str:
+    """Read one line from stdin, prompting on stderr so stdout carries only the batch path."""
+    print(prompt, end="", file=sys.stderr, flush=True)
+    line = sys.stdin.readline()
+    if not line:
+        raise EOFError("stdin closed")
+    return line.strip()
 
-    async for message in get_messages_fn(client, entity, latest_msg_id):
-        latest_msg_id = newest_message(latest_msg_id, message.id)
 
-        logger.debug("id: %s: %s", message.id, message.text)
-        tasks.append(message.mark_read())
+@dataclass
+class Terminal:
+    """Where login asks the person; tests pass fakes."""
 
-        # Get message content
-        content = message.text or ""
-        media_desc = get_media_description(message)
+    isatty: Callable[[], bool] = lambda: sys.stdin.isatty()  # noqa: E731
+    input: Callable[[str], str] = ask
+    getpass: Callable[[str], str] = getpass.getpass
 
-        # Skip messages with no content
-        if not content and not media_desc:
-            logger.debug("message %s has no content", message)
+
+def read_env(env: dict) -> tuple[int, str, pyrage.x25519.Identity]:
+    """`API_ID`, `API_HASH` and the age identity from `AGE_KEY`."""
+    missing = [name for name in ("API_ID", "API_HASH", "AGE_KEY") if not env.get(name)]
+    if missing:
+        raise ConfigError(f"set env vars: {', '.join(missing)}")
+    try:
+        api_id = int(env["API_ID"])
+    except ValueError:
+        raise ConfigError("API_ID must be an integer") from None
+    try:
+        identity = pyrage.x25519.Identity.from_str(env["AGE_KEY"].strip())
+    except pyrage.IdentityError:
+        raise ConfigError("AGE_KEY is not an age identity (AGE-SECRET-KEY-1...)") from None
+    return api_id, env["API_HASH"], identity
+
+
+def parse_channel(line: str) -> str | types.PeerChannel:
+    """`@name` or `t.me/name` gives the username; a numeric id or `t.me/c/<id>` a channel peer.
+
+    A numeric id may be bare (`1234567890`, as in `t.me/c/` links) or marked (`-1001234567890`).
+    """
+    if line.startswith("@") and len(line) > 1:
+        return line[1:]
+    if line.lstrip("-").isdigit():
+        return types.PeerChannel(utils.resolve_id(int(line))[0])
+    match = LINK_RE.fullmatch(line)
+    if not match:
+        raise ConfigError(f"channels list: not @username, t.me link or numeric id: {line!r}")
+    if match["id"]:
+        return types.PeerChannel(int(match["id"]))
+    return match["name"]
+
+
+def read_channels(path: Path) -> list[str | types.PeerChannel]:
+    """The channels of the list file, in order; empty lines and `#` comments are skipped."""
+    if not path.exists():
+        raise ConfigError(f"no channel list: {path} (see channels.example.txt)")
+    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    channels = [parse_channel(line) for line in lines if line and not line.startswith("#")]
+    if not channels:
+        raise ConfigError(f"channel list is empty: {path}")
+    return channels
+
+
+async def login(client, terminal: Terminal) -> bool:
+    """Make sure the client is logged in; ask on the terminal if not. True when it logged in now.
+
+    The 2FA password is read without echo, passed to Telegram and dropped: never logged or stored.
+    """
+    if await client.is_user_authorized():
+        return False
+    if not terminal.isatty():
+        raise ConfigError("no saved session and stdin is not a terminal: run it once by hand")
+    phone = terminal.input("Phone number: ")
+    await client.send_code_request(phone)
+    try:
+        await client.sign_in(phone, code=terminal.input("Login code: "))
+    except SessionPasswordNeededError:
+        await client.sign_in(password=terminal.getpass("2FA password: "))
+    logger.info("logged in")
+    return True
+
+
+def author_of(message) -> str | None:
+    """Post signature, or the name of the sender when the message has one apart from the chat."""
+    if message.post_author:
+        return message.post_author
+    if message.from_id is None or message.sender is None:
+        return None
+    return utils.get_display_name(message.sender) or None
+
+
+def to_record(channel: types.Channel, message) -> dict:
+    """One JSON Lines record of a message."""
+    username = channel.username
+    link_base = f"https://t.me/{username}" if username else f"https://t.me/c/{channel.id}"
+    return {
+        "channel": username,
+        "channel_id": channel.id,
+        "message_id": message.id,
+        "date": message.date.astimezone(timezone.utc).isoformat(),
+        "author": author_of(message),
+        "text": message.raw_text or "",
+        "media": get_media_description(message),
+        "link": f"{link_base}/{message.id}",
+    }
+
+
+async def fetch_channel(client, ref, last_ids: dict) -> tuple[int, list[dict], int | None]:
+    """All messages of one channel newer than its id in `last_ids`, oldest first, in memory.
+
+    Returns the channel id, the records to write and the new last id (None: channel is empty).
+    Service messages and messages with no text and no media give no record, but move the id.
+    """
+    channel = await client.get_entity(ref)
+    last_id = last_ids.get(str(channel.id))
+    if last_id is None:
+        newest = [m async for m in client.iter_messages(channel, limit=FIRST_RUN_LIMIT)]
+        messages = newest[::-1]
+    else:
+        messages = [m async for m in client.iter_messages(channel, min_id=last_id, reverse=True)]
+    records = [
+        to_record(channel, m)
+        for m in messages
+        if not isinstance(m, types.MessageService) and (m.raw_text or m.media)
+    ]
+    new_last_id = max((m.id for m in messages), default=last_id)
+    return channel.id, records, new_last_id
+
+
+async def repair_state(storage: Storage) -> dict:
+    """Load the state; if the run before died between batch and state, finish its state save."""
+    storage.remove_temp_files()
+    state = await storage.read_state()
+    batch = storage.batch_path(state["batch"] + 1)
+    if not batch.exists():
+        return state
+    logger.warning("state behind %s: repairing it from the batch", batch.name)
+    for line in (await storage.read_data(batch)).splitlines():
+        record = json.loads(line)
+        key = str(record["channel_id"])
+        state["channels"][key] = max(state["channels"].get(key, 0), record["message_id"])
+    state["batch"] += 1
+    await storage.write_state(state)
+    return state
+
+
+async def fetch_all(client, storage: Storage, channels: list) -> int:
+    """Fetch every channel, write one batch and then the state. Returns the exit code."""
+    state = await repair_state(storage)
+    if any(isinstance(ref, types.PeerChannel) for ref in channels):
+        await client.get_dialogs()  # numeric ids resolve only from entities the client has seen
+    last_ids = dict(state["channels"])
+    lines = []
+    failed = 0
+    for ref in channels:
+        name = ref if isinstance(ref, str) else ref.channel_id
+        try:
+            channel_id, records, last_id = await fetch_channel(client, ref, last_ids)
+        except FloodWaitError as e:
+            logger.error("%s: failed, Telegram asks to wait %d seconds", name, e.seconds)
+            failed += 1
             continue
+        except (RPCError, ValueError, OSError) as e:
+            logger.error("%s: failed: %s", name, e)
+            failed += 1
+            continue
+        logger.info("%s: %d new messages", name, len(records))
+        lines.extend(json.dumps(r, ensure_ascii=False) for r in records)
+        if last_id is not None:
+            last_ids[str(channel_id)] = last_id
 
-        # Combine text and media description
-        if media_desc:
-            content = f"{media_desc}\n{content}" if content else media_desc
-
-        tasks.append(storage.write_message(entity_path, message, content))
-
-        # If message has a photo, download and store it encrypted
-        if isinstance(message.media, types.MessageMediaPhoto):
-            photo_path = photos_dir / f"photo_{message.id}.jpg.age"
-            # Queue photo download and encryption task
-            photo_task = asyncio.create_task(
-                storage.download_and_encrypt_media(message, photo_path)
-            )
-            photo_tasks.append(photo_task)
-
-        username = await get_username(message)
-        messages.append(
-            {
-                "id": message.id,
-                "entity": entity,
-                "username": username,
-                "text": content,
-            }
-        )
-    tasks.append(storage.write_last_known_msg(entity, latest_msg_id))
-
-    # Process all tasks
-    if tasks:
-        logger.debug("waiting tasks to complete")
-        await asyncio.gather(*tasks)
-
-    # Process photo tasks
-    if photo_tasks:
-        logger.debug("waiting for photo tasks to complete")
-        await asyncio.gather(*photo_tasks)
-
-    # Generate summary
-    summary_request = messages2text(reversed(messages))
-
-    # Process photos for the summary if needed
-    # For now, we're just including text descriptions of photos in the summary
-    # In a future enhancement, we could decrypt and send photos to OpenAI for analysis
-
-    return await summary(oai_client, summary_request)
+    if lines:
+        state["batch"] += 1
+        batch = storage.batch_path(state["batch"])
+        await storage.write_data(batch, "".join(line + "\n" for line in lines))
+        print(batch)
+    if last_ids != state["channels"]:  # moved ids, also past service messages only
+        state["channels"] = last_ids
+        await storage.write_state(state)
+    return 1 if failed else 0
 
 
-def print_wrapped(text):
-    terminal_size = os.get_terminal_size().columns
+async def run(new_client: Callable, storage: Storage, channels: list, terminal: Terminal) -> int:
+    """Connect, log in if needed, fetch. Returns the exit code.
 
-    wrapped_text = "\n".join(
-        [textwrap.fill(line, terminal_size, replace_whitespace=False) for line in text.splitlines()]
-    )
-
-    print(wrapped_text)
-
-async def main():
-    logging.basicConfig(level=logging.WARN)
-
-    for dialog in await get_dialogs(client):
-        entity = dialog["id"]
-
-        if summary_response := await process_entity(entity):
-            print(f"📰 {dialog['name']}:")
-            print_wrapped(summary_response)
-            print()
-            print("*" * os.get_terminal_size().columns)  # separator
-            print()
-
-    session_string = StringSession.save(client.session)
-    await storage.save_session(session_string)
+    `new_client()` is called here because Telethon wants a running event loop to build a client.
+    """
+    client = new_client()
+    try:
+        await client.connect()
+    except OSError as e:
+        logger.error("cannot connect to Telegram: %s", e)
+        return 1
+    try:
+        try:
+            if await login(client, terminal):
+                await storage.save_session(client.session.save())
+        except (ConfigError, RPCError, EOFError) as e:
+            logger.error("login failed: %s", e)
+            return 2
+        return await fetch_all(client, storage, channels)
+    finally:
+        await client.disconnect()
 
 
-with client:
-    client.loop.run_until_complete(main())
+def telegram_client(session: StringSession, api_id: int, api_hash: str) -> TelegramClient:
+    """The real client; Telethon sleeps and retries by itself on FloodWaits up to the threshold."""
+    return TelegramClient(session, api_id, api_hash, flood_sleep_threshold=FLOOD_SLEEP_THRESHOLD)
+
+
+def main(
+    make_client: Callable = telegram_client,
+    data_path: Path | str = "data",
+    channels_path: Path | str = "channels.txt",
+    terminal: Terminal | None = None,
+    env: dict | None = None,
+) -> int:
+    """Read config, run one fetch and return the exit code. Tests pass fakes for every argument.
+
+    `make_client(session, api_id, api_hash)` builds the Telegram client.
+    """
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+    try:
+        api_id, api_hash, identity = read_env(os.environ if env is None else env)
+        channels = read_channels(Path(channels_path))
+        storage = Storage(data_path, identity)
+        session = storage.get_session()
+    except ConfigError as e:
+        logger.error("%s", e)
+        return 2
+    except pyrage.DecryptError:
+        logger.error("cannot decrypt the saved session with AGE_KEY")
+        return 2
+    new_client = partial(make_client, session, api_id, api_hash)
+    return asyncio.run(run(new_client, storage, channels, terminal or Terminal()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
