@@ -21,8 +21,11 @@ read in Telegram and exits. It takes at most 200 messages per channel per run (`
 
 ```sh
 pipenv install
-age-keygen -o key.txt   # your age identity; keep it safe
+age-keygen -pq=false -o key.txt   # your age identity; keep it safe
 ```
+
+`AGE_KEY` must be a classic X25519 identity, `AGE-SECRET-KEY-1...`. Since age 1.4 the default is a
+post-quantum `AGE-SECRET-KEY-PQ-1...`, which the run rejects (code 2). Before 1.4, drop `-pq=false`.
 
 Get `API_ID` and `API_HASH` for an app at https://my.telegram.org, then set:
 
@@ -32,8 +35,8 @@ export API_HASH=<your api hash>
 export AGE_KEY=<the AGE-SECRET-KEY-1... line of key.txt>
 ```
 
-The owner keeps `AGE_KEY` in `dev.key.age`, the identity encrypted to their own age recipients,
-made with `age-keygen | grep -v "^#" | age -R ~/.age.default.recipients.txt > dev.key.age`.
+The owner keeps `AGE_KEY` in `dev.key.age`, the identity encrypted to their own age recipients, made
+with `age-keygen -pq=false | grep -v "^#" | age -R ~/.age.default.recipients.txt > dev.key.age`.
 
 Copy `channels.example.txt` to `channels.txt` and list your channels, one per line: `@name`, a
 `t.me` link, or the numeric id of a private channel you are a member of (the number in its
