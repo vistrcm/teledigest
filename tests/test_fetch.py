@@ -191,9 +191,10 @@ def batch(home: Path, n: int) -> Path:
 
 
 def records(path: Path) -> list[dict]:
+    """Decrypt a batch and read it as JSON Lines: every line ends with "\\n", nothing else."""
     text = pyrage.decrypt(path.read_bytes(), [IDENTITY]).decode()
     assert text.endswith("\n")
-    return [json.loads(line) for line in text.splitlines()]
+    return [json.loads(line) for line in text[:-1].split("\n")]
 
 
 def state(home: Path) -> dict:
@@ -267,6 +268,24 @@ def test_crash_between_batch_and_state_is_repaired(home, tg):
     tg.posts(202, 1)
     assert run(home, tg) == 0
     assert ids(records(batch(home, 3)), 202) == [4] and ids(records(batch(home, 3)), 101) == []
+
+
+def test_crash_repair_reads_text_with_unicode_line_separators(home, tg):
+    """json.dumps(ensure_ascii=False) keeps U+2028, U+2029 and U+0085 raw inside a line."""
+    save_session(home, tg)
+    tg.posts(101, 1)
+    assert run(home, tg) == 0
+    state_file = home / "data" / "state.json.age"
+    state_after_first = state_file.read_bytes()
+    text = "line\u2028separator\u2029paragraph\x85next line"
+    tg.post(101, text)
+    assert run(home, tg) == 0
+    assert [r["text"] for r in records(batch(home, 2))] == [text]
+    state_file.write_bytes(state_after_first)  # died after the batch rename, before the state
+
+    assert run(home, tg) == 0
+    assert state(home) == {"batch": 2, "channels": {"101": 2}}
+    assert not batch(home, 3).exists()
 
 
 @pytest.mark.parametrize("error", [

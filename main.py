@@ -213,15 +213,19 @@ async def fetch_channel(client, ref, last_ids: dict) -> tuple[int, list[dict], i
 
 
 async def repair_state(storage: Storage) -> dict:
-    """Load the state; if the run before died between batch and state, finish its state save."""
+    """Load the state; if the run before died between batch and state, finish its state save.
+
+    The batch is split on "\\n" only: `splitlines()` also cuts on U+2028, U+2029 and U+0085,
+    which `json.dumps(ensure_ascii=False)` leaves raw inside a message text.
+    """
     storage.remove_temp_files()
     state = await storage.read_state()
     batch = storage.batch_path(state["batch"] + 1)
     if not batch.exists():
         return state
     logger.warning("state behind %s: repairing it from the batch", batch.name)
-    for line in (await storage.read_data(batch)).splitlines():
-        record = json.loads(line)
+    text = await storage.read_data(batch)
+    for record in (json.loads(line) for line in text.split("\n") if line):
         key = str(record["channel_id"])
         state["channels"][key] = max(state["channels"].get(key, 0), record["message_id"])
     state["batch"] += 1
