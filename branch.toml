@@ -5,4 +5,12 @@ created = "2026-12-20T03:19:53Z"
 base = "bcfeda1b4c57a36af8fba13ef5b6fadebd885447"
 status = "open"
 head = "bcfeda1b4c57a36af8fba13ef5b6fadebd885447"
+ready_head = "ac3c203b84cbc752e68fb08e34f1a32a4796ce84"
 external_id = "readmark#01"
+
+[[revisions]]
+n = 1
+head = "ac3c203b84cbc752e68fb08e34f1a32a4796ce84"
+base = "bcfeda1b4c57a36af8fba13ef5b6fadebd885447"
+time = "2026-12-20T03:23:43Z"
+desc = "763e0df60362530c"
