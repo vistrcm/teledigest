@@ -10,12 +10,12 @@ pillow = "*"
 aiohttp = "*"
 hachoir = "*"
 pyrage = "*"
-openai = "*"
 
 [dev-packages]
 flameprof = "*"
 scalene = "*"
 ruff = "*"
+pytest = "*"
 
 [requires]
 python_version = "3.13"
