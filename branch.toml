@@ -3,9 +3,11 @@ name = "cm/fetch-02"
 author = "CM"
 created = "2026-12-20T03:35:28Z"
 base = "9bfb5a36ec62df8247140f5216f2002336505091"
-status = "open"
-head = "9bfb5a36ec62df8247140f5216f2002336505091"
+status = "merged"
+head = "cd9805200104d0d417c47494940e70c47a68ba1d"
 ready_head = "cd9805200104d0d417c47494940e70c47a68ba1d"
+merged_as = "cb6cbc0519acfac756541060cb15d680cbcbcc34"
+merged_by = "CM <cm@localhost>"
 external_id = "fetch#02"
 
 [[revisions]]
