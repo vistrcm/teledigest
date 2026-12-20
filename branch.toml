@@ -3,9 +3,11 @@ name = "cm/readmark-01"
 author = "CM"
 created = "2026-12-20T03:19:53Z"
 base = "bcfeda1b4c57a36af8fba13ef5b6fadebd885447"
-status = "open"
-head = "bcfeda1b4c57a36af8fba13ef5b6fadebd885447"
+status = "merged"
+head = "ac3c203b84cbc752e68fb08e34f1a32a4796ce84"
 ready_head = "ac3c203b84cbc752e68fb08e34f1a32a4796ce84"
+merged_as = "495c867dce097074344d912fad083670c0af67f6"
+merged_by = "CM <cm@localhost>"
 external_id = "readmark#01"
 
 [[revisions]]
