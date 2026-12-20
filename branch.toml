@@ -1,0 +1,8 @@
+format = 1
+name = "cm/fetch-02"
+author = "CM"
+created = "2026-12-20T03:35:28Z"
+base = "9bfb5a36ec62df8247140f5216f2002336505091"
+status = "open"
+head = "9bfb5a36ec62df8247140f5216f2002336505091"
+external_id = "fetch#02"
