@@ -79,11 +79,12 @@ def get_media_description(message):
         return "[CONTACT]"
 
     elif isinstance(message.media, types.MessageMediaPoll):
-        return f"[POLL: {message.media.poll.question}]"
+        question = message.media.poll.question  # TextWithEntities since layer 178, str before
+        return f"[POLL: {getattr(question, 'text', question)}]"
 
     elif isinstance(message.media, types.MessageMediaWebPage):
-        title = getattr(message.media.webpage, "title", "")
-        return f"[WEBPAGE: {title}]"
+        title = getattr(message.media.webpage, "title", None)
+        return f"[WEBPAGE{': ' + title if title else ''}]"
 
     return "[MEDIA]"
 
@@ -161,10 +162,17 @@ async def login(client, terminal: Terminal) -> bool:
         raise ConfigError("no saved session and stdin is not a terminal: run it once by hand")
     phone = terminal.input("Phone number: ")
     await client.send_code_request(phone)
+    # Telethon takes an empty code as "send a new code" and an empty password as a ValueError
+    code = terminal.input("Login code: ")
+    if not code:
+        raise ConfigError("empty login code")
     try:
-        await client.sign_in(phone, code=terminal.input("Login code: "))
+        await client.sign_in(phone, code=code)
     except SessionPasswordNeededError:
-        await client.sign_in(password=terminal.getpass("2FA password: "))
+        password = terminal.getpass("2FA password: ")
+        if not password:
+            raise ConfigError("empty 2FA password") from None
+        await client.sign_in(password=password)
     logger.info("logged in")
     return True
 
@@ -290,11 +298,10 @@ async def mark_all_read(client, to_mark: list[tuple[types.Channel, int]]) -> int
     return failed
 
 
-async def fetch_all(client, storage: Storage, channels: list) -> int:
+async def fetch_all(client, storage: Storage, channels: list, state: dict) -> int:
     """Fetch every channel, write one batch and then the state, then mark the channels of the
     batch as read. Returns the exit code.
     """
-    state = await repair_state(storage)
     await load_dialogs(client, channels)
     last_ids = dict(state["channels"])
     lines = []
@@ -332,10 +339,16 @@ async def fetch_all(client, storage: Storage, channels: list) -> int:
 
 
 async def run(new_client: Callable, storage: Storage, channels: list, terminal: Terminal) -> int:
-    """Connect, log in if needed, fetch. Returns the exit code.
+    """Load the state, connect, log in if needed, fetch. Returns the exit code.
 
+    The state is loaded first, so a state that cannot be decrypted ends the run before the login.
     `new_client()` is called here because Telethon wants a running event loop to build a client.
     """
+    try:
+        state = await repair_state(storage)
+    except pyrage.DecryptError:
+        logger.error("cannot decrypt the saved state in %s with AGE_KEY", storage.data)
+        return 2
     client = new_client()
     try:
         await client.connect()
@@ -349,7 +362,7 @@ async def run(new_client: Callable, storage: Storage, channels: list, terminal: 
         except (ConfigError, RPCError, EOFError) as e:
             logger.error("login failed: %s", e)
             return 2
-        return await fetch_all(client, storage, channels)
+        return await fetch_all(client, storage, channels, state)
     finally:
         await client.disconnect()
 

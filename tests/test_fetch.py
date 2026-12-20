@@ -109,6 +109,10 @@ class FakeClient:
 
     async def sign_in(self, phone=None, code=None, *, password=None):
         self.tg.sign_ins.append({"phone": phone, "code": code, "password": password})
+        if phone and not code and not password:
+            return  # like Telethon: sends a new code, no error, not logged in
+        if not code and not password:
+            raise ValueError("You must provide a phone and a code the first time")
         if password is None and code != CODE:
             raise PhoneCodeInvalidError(request=None)
         if password is None and self.tg.password:
@@ -168,6 +172,7 @@ class FakeTerminal(main.Terminal):
     def __init__(self, tty: bool = True):
         self.asked: list[str] = []
         self.answers = {"Phone number: ": PHONE, "Login code: ": CODE}
+        self.password = PASSWORD
         super().__init__(isatty=lambda: tty, input=self.answer, getpass=self.secret)
 
     def answer(self, prompt: str) -> str:
@@ -177,7 +182,7 @@ class FakeTerminal(main.Terminal):
 
     def secret(self, prompt: str) -> str:
         self.asked.append("getpass:" + prompt)
-        return PASSWORD
+        return self.password
 
 
 @pytest.fixture
@@ -446,6 +451,62 @@ def test_wrong_login_code_is_exit_2(home, tg):
     terminal.answers["Login code: "] = "00000"
     assert run(home, tg, terminal) == 2
     assert not (home / "data" / "sessions" / "user.session.age").exists()
+
+
+def test_empty_login_code_is_exit_2(home, tg, caplog):
+    terminal = FakeTerminal()
+    terminal.answers["Login code: "] = ""
+    assert run(home, tg, terminal) == 2
+    assert "login failed: empty login code" in caplog.text
+    assert tg.sign_ins == []
+    assert not (home / "data" / "sessions" / "user.session.age").exists()
+
+
+def test_empty_2fa_login_password_is_exit_2(home, tg, caplog):
+    tg.password = PASSWORD
+    terminal = FakeTerminal()
+    terminal.password = ""
+    assert run(home, tg, terminal) == 2  # a ValueError from sign_in would raise here
+    assert "login failed: empty 2FA password" in caplog.text
+    assert [s["password"] for s in tg.sign_ins] == [None]
+    assert not (home / "data" / "sessions" / "user.session.age").exists()
+
+
+def test_state_from_another_key_is_exit_2_before_login(home, tg, caplog):
+    state_file = home / "data" / "state.json.age"
+    state_file.parent.mkdir(parents=True)
+    other = pyrage.x25519.Identity.generate().to_public()
+    state_file.write_bytes(pyrage.encrypt(b'{"batch": 3, "channels": {}}', [other]))
+    before = state_file.read_bytes()
+    tg.posts(101, 1)
+    terminal = FakeTerminal()
+    assert run(home, tg, terminal) == 2
+    assert "cannot decrypt the saved state" in caplog.text
+    assert terminal.asked == [] and tg.sign_ins == []
+    assert state_file.read_bytes() == before
+    assert not (home / "data" / "messages").exists()
+
+
+def test_poll_and_webpage_labels():
+    def label(media) -> str:
+        return main.get_media_description(SimpleNamespace(media=media))
+
+    def poll(question) -> types.MessageMediaPoll:
+        return types.MessageMediaPoll(
+            poll=types.Poll(id=1, question=question, answers=[]), results=types.PollResults()
+        )
+
+    def page(title) -> types.MessageMediaWebPage:
+        return types.MessageMediaWebPage(webpage=types.WebPage(
+            id=1, url="https://e.com", display_url="e.com", hash=0, title=title,
+        ))
+
+    assert label(poll(types.TextWithEntities(text="Who wins?", entities=[]))) == "[POLL: Who wins?]"
+    assert label(poll("Who wins?")) == "[POLL: Who wins?]"
+    assert label(page(None)) == "[WEBPAGE]"
+    assert label(page("")) == "[WEBPAGE]"
+    assert label(page("News")) == "[WEBPAGE: News]"
+    assert label(types.MessageMediaWebPage(webpage=types.WebPageEmpty(id=1))) == "[WEBPAGE]"
 
 
 def test_no_session_and_no_terminal_is_exit_2(home, tg):
