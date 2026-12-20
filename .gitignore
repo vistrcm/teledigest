@@ -3,3 +3,5 @@
 data/
 # your channel list, see channels.example.txt
 channels.txt
+# your age identity, never commit
+key.txt
