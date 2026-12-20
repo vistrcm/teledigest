@@ -229,11 +229,22 @@ async def repair_state(storage: Storage) -> dict:
     return state
 
 
+async def load_dialogs(client, channels: list) -> None:
+    """Load the dialogs when the list has numeric ids: Telethon resolves one only from an entity
+    the client has seen. On failure the numeric channels fail by themselves; the others go on.
+    """
+    if not any(isinstance(ref, types.PeerChannel) for ref in channels):
+        return
+    try:
+        await client.get_dialogs()
+    except (RPCError, OSError) as e:
+        logger.warning("cannot load dialogs, numeric channel ids may fail: %s", e)
+
+
 async def fetch_all(client, storage: Storage, channels: list) -> int:
     """Fetch every channel, write one batch and then the state. Returns the exit code."""
     state = await repair_state(storage)
-    if any(isinstance(ref, types.PeerChannel) for ref in channels):
-        await client.get_dialogs()  # numeric ids resolve only from entities the client has seen
+    await load_dialogs(client, channels)
     last_ids = dict(state["channels"])
     lines = []
     failed = 0

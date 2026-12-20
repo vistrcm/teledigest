@@ -40,6 +40,7 @@ class FakeTelegram:
         self.sessions: set[str] = set()
         self.password: str | None = None
         self.fail: dict[int, Exception] = {}  # raised after the first message of the channel
+        self.dialogs_error: Exception | None = None
         self.sign_ins: list[dict] = []
 
     def add_channel(self, channel_id: int, username: str | None) -> types.Channel:
@@ -86,6 +87,7 @@ class FakeClient:
     def __init__(self, tg: FakeTelegram, session: StringSession):
         self.tg, self.session = tg, session
         self.connected = False
+        self.dialogs_loaded = False
 
     async def connect(self):
         self.connected = True
@@ -112,13 +114,19 @@ class FakeClient:
         self.session.auth_key = new.auth_key
 
     async def get_dialogs(self):
+        if self.tg.dialogs_error:
+            raise self.tg.dialogs_error
+        self.dialogs_loaded = True
         return []
 
     async def get_entity(self, ref):
+        """Like Telethon: a username resolves by itself, a numeric id only from seen dialogs."""
         for channel in self.tg.channels.values():
-            if ref in (channel.username, types.PeerChannel(channel.id)):
+            if ref == channel.username:
                 return channel
-        raise ValueError(f'No user has "{ref}" as username')
+            if ref == types.PeerChannel(channel.id) and self.dialogs_loaded:
+                return channel
+        raise ValueError(f"Could not find the input entity for {ref!r}")
 
     async def iter_messages(self, entity, limit=None, *, min_id=0, reverse=False):
         assert self.connected
@@ -283,6 +291,20 @@ def test_failed_channel_keeps_its_id(home, tg, caplog, error):
     assert run(home, tg) == 0
     recs = records(batch(home, 3))
     assert ids(recs, 101) == [3, 4, 5] and ids(recs, 202) == []
+
+
+def test_dialogs_failure_fails_only_numeric_channels(home, tg):
+    save_session(home, tg)
+    tg.posts(101, 1), tg.posts(202, 1)
+    tg.dialogs_error = ConnectionError("network down")
+    assert run(home, tg) == 1
+    assert ids(records(batch(home, 1)), 101) == [1]
+    assert state(home)["channels"] == {"101": 1}
+
+    tg.dialogs_error = None
+    assert run(home, tg) == 0
+    recs = records(batch(home, 2))
+    assert ids(recs, 101) == [] and ids(recs, 202) == [1]
 
 
 def test_unknown_channel_fails_only_itself(home, tg):
