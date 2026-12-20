@@ -3,9 +3,11 @@ name = "cm/readme-02"
 author = "CM"
 created = "2026-12-20T04:28:41Z"
 base = "851b8826696982c319858801a62762cd150dea38"
-status = "open"
-head = "851b8826696982c319858801a62762cd150dea38"
+status = "merged"
+head = "632b859c28acedff35277005ad8c3d7019bfb766"
 ready_head = "632b859c28acedff35277005ad8c3d7019bfb766"
+merged_as = "c2966362d0d09315e019f42c3c286cd390d7d98e"
+merged_by = "CM <cm@localhost>"
 external_id = "readme#02"
 
 [[revisions]]
