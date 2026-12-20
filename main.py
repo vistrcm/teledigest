@@ -160,9 +160,12 @@ async def login(client, terminal: Terminal) -> bool:
         return False
     if not terminal.isatty():
         raise ConfigError("no saved session and stdin is not a terminal: run it once by hand")
+    # Telethon turns a phone it cannot parse into None and then fails with a TypeError,
+    # takes an empty code as "send a new code" and an empty password as a ValueError
     phone = terminal.input("Phone number: ")
+    if utils.parse_phone(phone) is None:
+        raise ConfigError("not a phone number")
     await client.send_code_request(phone)
-    # Telethon takes an empty code as "send a new code" and an empty password as a ValueError
     code = terminal.input("Login code: ")
     if not code:
         raise ConfigError("empty login code")

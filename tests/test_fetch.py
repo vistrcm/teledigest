@@ -21,6 +21,7 @@ from telethon.errors import (
 )
 from telethon.sessions import StringSession
 from telethon.tl import functions, types
+from telethon import utils
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
@@ -44,6 +45,7 @@ class FakeTelegram:
         self.fail: dict[int, Exception] = {}  # raised after the first message of the channel
         self.dialogs_error: Exception | None = None
         self.sign_ins: list[dict] = []
+        self.code_requests: list[str] = []  # phone of each send_code_request
         self.markers: dict[int, int] = {}  # read_inbox_max_id per channel
         self.acks: list[tuple[int, int]] = []  # (channel id, max_id) of each mark-as-read
         self.ack_errors: list[Exception] = []  # raised by the next mark-as-read calls, in turn
@@ -105,7 +107,8 @@ class FakeClient:
         return self.session.save() in self.tg.sessions
 
     async def send_code_request(self, phone: str):
-        assert phone == PHONE
+        self.tg.code_requests.append(phone)
+        assert utils.parse_phone(phone) == utils.parse_phone(PHONE)
 
     async def sign_in(self, phone=None, code=None, *, password=None):
         self.tg.sign_ins.append({"phone": phone, "code": code, "password": password})
@@ -460,6 +463,25 @@ def test_empty_login_code_is_exit_2(home, tg, caplog):
     assert "login failed: empty login code" in caplog.text
     assert tg.sign_ins == []
     assert not (home / "data" / "sessions" / "user.session.age").exists()
+
+
+@pytest.mark.parametrize("phone", ["", "  ", "abc", "+1-000 abc"])
+def test_bad_phone_is_exit_2(home, tg, caplog, phone):
+    terminal = FakeTerminal()
+    terminal.answers["Phone number: "] = phone
+    assert run(home, tg, terminal) == 2  # a TypeError from send_code_request would raise here
+    assert "login failed: not a phone number" in caplog.text
+    assert tg.code_requests == [] and tg.sign_ins == []
+    assert not (home / "data" / "sessions" / "user.session.age").exists()
+    assert not (home / "data" / "messages").exists()
+
+
+def test_phone_with_plus_spaces_and_dashes_logs_in(home, tg):
+    terminal = FakeTerminal()
+    terminal.answers["Phone number: "] = "+1 000-000 0000"
+    assert run(home, tg, terminal) == 0
+    assert tg.code_requests == ["+1 000-000 0000"]
+    assert (home / "data" / "sessions" / "user.session.age").exists()
 
 
 def test_empty_2fa_login_password_is_exit_2(home, tg, caplog):
