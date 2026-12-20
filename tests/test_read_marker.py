@@ -119,6 +119,17 @@ def test_second_run_with_nothing_new_marks_nothing(home, tg, capsys):
     assert tg.acks == [(101, 3)]
 
 
+def test_saved_id_above_marker_with_nothing_new_is_marked(home, tg, capsys):
+    save_session(home, tg)
+    save_state(home, {"101": 105})
+    tg.posts(101, 105)
+    tg.markers[101] = 100
+    assert run(home, tg) == 0
+    assert capsys.readouterr().out == ""
+    assert not batch(home, 1).exists()
+    assert tg.acks == [(101, 105)]
+
+
 def test_flood_wait_on_mark_is_waited_out(home, tg, sleeps):
     save_session(home, tg)
     tg.posts(101, 3)
@@ -143,6 +154,10 @@ def test_mark_failure_keeps_batch_and_is_exit_1(home, tg, sleeps, caplog, errors
     assert tg.acks == [(202, 2)]
     assert "101: not marked as read" in caplog.text
 
+    assert run(home, tg) == 0
+    assert not batch(home, 2).exists()
+    assert tg.acks == [(202, 2), (101, 3)]
+
 
 def test_trailing_service_message_is_marked_too(home, tg):
     save_session(home, tg)
@@ -153,12 +168,12 @@ def test_trailing_service_message_is_marked_too(home, tg):
     assert tg.acks == [(101, 2)]
 
 
-def test_channel_with_only_service_messages_is_not_marked(home, tg):
+def test_channel_with_only_service_messages_is_marked(home, tg):
     save_session(home, tg)
     tg.post(101, service=True)
     assert run(home, tg) == 0
     assert not batch(home, 1).exists()
-    assert tg.acks == []
+    assert tg.acks == [(101, 1)]
 
 
 @pytest.fixture(autouse=True)
