@@ -4,8 +4,10 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyrage
 import pytest
@@ -18,7 +20,7 @@ from telethon.errors import (
     SessionPasswordNeededError,
 )
 from telethon.sessions import StringSession
-from telethon.tl import types
+from telethon.tl import functions, types
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
@@ -42,6 +44,10 @@ class FakeTelegram:
         self.fail: dict[int, Exception] = {}  # raised after the first message of the channel
         self.dialogs_error: Exception | None = None
         self.sign_ins: list[dict] = []
+        self.markers: dict[int, int] = {}  # read_inbox_max_id per channel
+        self.acks: list[tuple[int, int]] = []  # (channel id, max_id) of each mark-as-read
+        self.ack_errors: list[Exception] = []  # raised by the next mark-as-read calls, in turn
+        self.on_ack: Callable[[int, int], None] | None = None  # called before each mark-as-read
 
     def add_channel(self, channel_id: int, username: str | None) -> types.Channel:
         channel = types.Channel(
@@ -82,7 +88,7 @@ class FakeTelegram:
 
 
 class FakeClient:
-    """Read-only Telethon client surface that `main` uses. It has no method that writes."""
+    """Telethon client surface that `main` uses; the only write is mark-as-read."""
 
     def __init__(self, tg: FakeTelegram, session: StringSession):
         self.tg, self.session = tg, session
@@ -127,6 +133,22 @@ class FakeClient:
             if ref == types.PeerChannel(channel.id) and self.dialogs_loaded:
                 return channel
         raise ValueError(f"Could not find the input entity for {ref!r}")
+
+    async def __call__(self, request):
+        """Only `GetPeerDialogsRequest`: the dialog of each channel with its read marker."""
+        assert isinstance(request, functions.messages.GetPeerDialogsRequest)
+        return SimpleNamespace(dialogs=[
+            SimpleNamespace(read_inbox_max_id=self.tg.markers.get(peer.id, 0))
+            for peer in request.peers
+        ])
+
+    async def send_read_acknowledge(self, entity, *, max_id: int):
+        if self.tg.on_ack:
+            self.tg.on_ack(entity.id, max_id)
+        if self.tg.ack_errors:
+            raise self.tg.ack_errors.pop(0)
+        self.tg.acks.append((entity.id, max_id))
+        self.tg.markers[entity.id] = max(self.tg.markers.get(entity.id, 0), max_id)
 
     async def iter_messages(self, entity, limit=None, *, min_id=0, reverse=False):
         assert self.connected
@@ -222,17 +244,17 @@ def test_two_runs_return_each_message_once(home, tg, capsys):
     assert state(home) == {"batch": 2, "channels": {"101": 5, "202": 6}}
 
 
-def test_first_run_returns_newest_50_oldest_first(home, tg):
+def test_first_run_returns_newest_cap_oldest_first(home, tg):
     save_session(home, tg)
-    tg.posts(101, 60), tg.posts(202, 3)
-    assert main.FIRST_RUN_LIMIT == 50
+    tg.posts(101, 210), tg.posts(202, 3)
+    assert main.CAP == 200
     assert run(home, tg) == 0
     recs = records(batch(home, 1))
-    assert ids(recs, 101) == list(range(11, 61))
+    assert ids(recs, 101) == list(range(11, 211))
     assert ids(recs, 202) == [1, 2, 3]
     tg.posts(101, 1)
     assert run(home, tg) == 0
-    assert ids(records(batch(home, 2)), 101) == [61]
+    assert ids(records(batch(home, 2)), 101) == [211]
 
 
 def test_no_new_messages_writes_nothing(home, tg, capsys):

@@ -1,7 +1,10 @@
-"""Fetch new messages of the channels in `channels.txt` once, as one age-encrypted JSON Lines batch.
+"""Fetch unread messages of the channels in `channels.txt` once, as one age-encrypted JSON Lines
+batch, then mark them as read in Telegram.
 
-Run: `pipenv run python main.py`. Prints the path of the new batch file on stdout; logs go to
-stderr. Exit codes: 0 all channels fetched, 1 at least one channel failed, 2 config or login error.
+Unread is what lies above Telegram's read marker of the channel (or above our saved id, if that is
+higher). Run: `pipenv run python main.py`. Prints the path of the new batch file on stdout; logs go
+to stderr. Exit codes: 0 all channels fetched and marked, 1 at least one channel failed to fetch or
+to be marked as read, 2 config or login error.
 """
 
 import asyncio
@@ -21,14 +24,15 @@ import pyrage
 from telethon import TelegramClient, utils
 from telethon.errors import FloodWaitError, RPCError, SessionPasswordNeededError
 from telethon.sessions import StringSession
-from telethon.tl import types
+from telethon.tl import functions, types
 
 from data import Storage
 
 logger = logging.getLogger(__name__)
 
-FIRST_RUN_LIMIT = 50  # messages returned the first time a channel is fetched
+CAP = 200  # most messages taken from one channel in one run; a longer backlog goes oldest first
 FLOOD_SLEEP_THRESHOLD = 600  # seconds Telethon sleeps by itself on a FloodWait before failing
+MARK_ATTEMPTS = 3  # tries of one mark-as-read call when Telegram asks to wait
 
 LINK_RE = re.compile(r"(?:https?://)?t\.me/(?:c/(?P<id>\d+)|(?P<name>\w+))(?:/\d+)?/?")
 
@@ -190,26 +194,37 @@ def to_record(channel: types.Channel, message) -> dict:
     }
 
 
-async def fetch_channel(client, ref, last_ids: dict) -> tuple[int, list[dict], int | None]:
-    """All messages of one channel newer than its id in `last_ids`, oldest first, in memory.
+async def read_marker(client, channel: types.Channel) -> int:
+    """Telegram's read marker of the channel: the highest id read (0 when it is not a dialog)."""
+    result = await client(functions.messages.GetPeerDialogsRequest(peers=[channel]))
+    return max((d.read_inbox_max_id for d in result.dialogs), default=0)
 
-    Returns the channel id, the records to write and the new last id (None: channel is empty).
-    Service messages and messages with no text and no media give no record, but move the id.
+
+async def fetch_channel(
+    client, ref, last_ids: dict
+) -> tuple[types.Channel, list[dict], int | None]:
+    """Up to `CAP` unread messages of one channel, oldest first, in memory.
+
+    Unread starts above the larger of Telegram's read marker and the id in `last_ids`; when both
+    are missing the channel gives its newest `CAP` messages. Returns the channel, the records to
+    write and the new last id (None: channel is empty). Service messages and messages with no
+    text and no media give no record, but move the id.
     """
     channel = await client.get_entity(ref)
     last_id = last_ids.get(str(channel.id))
-    if last_id is None:
-        newest = [m async for m in client.iter_messages(channel, limit=FIRST_RUN_LIMIT)]
-        messages = newest[::-1]
+    start = max(await read_marker(client, channel), last_id or 0)
+    if start:
+        it = client.iter_messages(channel, limit=CAP, min_id=start, reverse=True)
+        messages = [m async for m in it]
     else:
-        messages = [m async for m in client.iter_messages(channel, min_id=last_id, reverse=True)]
+        messages = [m async for m in client.iter_messages(channel, limit=CAP)][::-1]
     records = [
         to_record(channel, m)
         for m in messages
         if not isinstance(m, types.MessageService) and (m.raw_text or m.media)
     ]
     new_last_id = max((m.id for m in messages), default=last_id)
-    return channel.id, records, new_last_id
+    return channel, records, new_last_id
 
 
 async def repair_state(storage: Storage) -> dict:
@@ -245,17 +260,50 @@ async def load_dialogs(client, channels: list) -> None:
         logger.warning("cannot load dialogs, numeric channel ids may fail: %s", e)
 
 
+async def mark_read(client, channel: types.Channel, max_id: int) -> None:
+    """Mark the channel as read up to `max_id`; a FloodWait within the threshold is waited out."""
+    for attempt in range(1, MARK_ATTEMPTS + 1):
+        try:
+            await client.send_read_acknowledge(channel, max_id=max_id)
+            return
+        except FloodWaitError as e:
+            if attempt == MARK_ATTEMPTS or e.seconds > FLOOD_SLEEP_THRESHOLD:
+                raise
+            logger.warning("%s: Telegram asks to wait %d seconds to mark as read", channel.id,
+                           e.seconds)
+            await asyncio.sleep(e.seconds)
+
+
+async def mark_all_read(client, to_mark: list[tuple[types.Channel, int]]) -> int:
+    """Mark each channel as read up to its id. Returns how many channels failed."""
+    failed = 0
+    for channel, max_id in to_mark:
+        try:
+            await mark_read(client, channel, max_id)
+        except FloodWaitError as e:
+            logger.error("%s: not marked as read, Telegram asks to wait %d seconds",
+                         channel.id, e.seconds)
+            failed += 1
+        except (RPCError, OSError) as e:
+            logger.error("%s: not marked as read: %s", channel.id, e)
+            failed += 1
+    return failed
+
+
 async def fetch_all(client, storage: Storage, channels: list) -> int:
-    """Fetch every channel, write one batch and then the state. Returns the exit code."""
+    """Fetch every channel, write one batch and then the state, then mark the channels of the
+    batch as read. Returns the exit code.
+    """
     state = await repair_state(storage)
     await load_dialogs(client, channels)
     last_ids = dict(state["channels"])
     lines = []
+    to_mark = []  # (channel, id to mark as read up to)
     failed = 0
     for ref in channels:
         name = ref if isinstance(ref, str) else ref.channel_id
         try:
-            channel_id, records, last_id = await fetch_channel(client, ref, last_ids)
+            channel, records, last_id = await fetch_channel(client, ref, last_ids)
         except FloodWaitError as e:
             logger.error("%s: failed, Telegram asks to wait %d seconds", name, e.seconds)
             failed += 1
@@ -267,7 +315,9 @@ async def fetch_all(client, storage: Storage, channels: list) -> int:
         logger.info("%s: %d new messages", name, len(records))
         lines.extend(json.dumps(r, ensure_ascii=False) for r in records)
         if last_id is not None:
-            last_ids[str(channel_id)] = last_id
+            last_ids[str(channel.id)] = last_id
+        if records:  # up to the last id, so trailing service messages do not stay unread
+            to_mark.append((channel, last_id))
 
     if lines:
         state["batch"] += 1
@@ -277,6 +327,7 @@ async def fetch_all(client, storage: Storage, channels: list) -> int:
     if last_ids != state["channels"]:  # moved ids, also past service messages only
         state["channels"] = last_ids
         await storage.write_state(state)
+    failed += await mark_all_read(client, to_mark)
     return 1 if failed else 0
 
 
