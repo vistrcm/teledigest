@@ -1,4 +1,13 @@
 [env]
 
+MISE_SOPS_AGE_KEY_FILE = "~/.config/mise/age.txt"
+
 [env._]
 file = ".env.json"
+
+[settings.sops]
+rops = false
+
+[tools]
+age = "1.4.0"
+sops = "3.13.3"
